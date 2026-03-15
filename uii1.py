@@ -1,0 +1,831 @@
+import streamlit as st
+import requests
+import uuid
+import re
+
+# ─────────────────────────────────────────────
+# Config
+# ─────────────────────────────────────────────
+API_URL = "http://127.0.0.1:8000/chat"
+
+PLAN_KEYWORDS_LOWER = [
+    "bmi", "7-day", "daily calorie", "workout plan", "diet plan",
+    "meal plan", "fitness plan", "nutrition", "exercise plan",
+    "weekly plan", "day 1", "day 2", "breakfast", "lunch", "dinner"
+]
+
+def is_plan_response(text: str) -> bool:
+    lower = text.lower()
+    return sum(1 for kw in PLAN_KEYWORDS_LOWER if kw in lower) >= 2
+
+def extract_profile(messages: list) -> dict:
+    """
+    Parse profile fields from ALL messages (user + bot).
+    Handles natural conversational patterns like:
+      - "I'm 25"  /  "I am 25 years old"  /  "age: 25"
+      - "70kg"  /  "70 kg"  /  "i weigh 70"
+      - "165cm"  /  "5'5"  /  "165 cm tall"
+      - Bot confirmations: "Great, so you're 25 years old"
+    """
+    profile = {"name": None, "age": None, "gender": None,
+               "height": None, "weight": None, "activity": None, "goal": None,
+               "diet_preference": None}
+
+    # Use ALL messages for context (bot confirms what user said)
+    all_text  = " ".join(m["content"] for m in messages).lower()
+    user_text = " ".join(m["content"] for m in messages if m["role"] == "user").lower()
+
+    # ── Name ──────────────────────────────────────────────
+    for pattern in [
+        r"(?:my name is|i am|call me|i'm|name[:\s]+)\s*([A-Z][a-z]{1,14})",
+        r"(?:name is|called|hi,? i'?m)\s+([A-Z][a-z]{1,14})",
+        r"(?:name[:\-\s]+)([A-Z][a-z]{1,14})",
+    ]:
+        m = re.search(pattern, " ".join(msg["content"] for msg in messages if msg["role"] == "user"))
+        if m:
+            candidate = m.group(1).strip()
+            if candidate.lower() not in ("the","a","an","my","your","their","our","is","am","are","be"):
+                profile["name"] = candidate.capitalize()
+                break
+
+    # ── Age ───────────────────────────────────────────────
+    for pattern in [
+        r"i[' ]?m\s+(\d{1,2})\s*(?:years?(?:\s+old)?|yr)",
+        r"i am\s+(\d{1,2})\s*(?:years?(?:\s+old)?|yr)?",
+        r"(\d{1,2})\s*(?:years?\s+old|yr\s+old|yrs?\s+old)",
+        r"age[:\s\-]+(\d{1,2})\b",
+        r"\bage\s+(?:is\s+)?(\d{1,2})\b",
+        r"(?:^|\s)(\d{1,2})\s*(?:years?|yr)s?\b",
+        r"(?:i[' ]?m|am)\s+(\d{1,2})\b",
+    ]:
+        m = re.search(pattern, all_text)
+        if m:
+            age_val = int(m.group(1))
+            if 10 <= age_val <= 90:
+                profile["age"] = str(age_val) + " yrs"
+                break
+
+    # ── Height ────────────────────────────────────────────
+    for pattern in [
+        r"(\d{3})\s*cm",
+        r"height[:\s\-]+(\d{3})\b",
+        r"(\d{3})\s*(?:centimeters?|centimetres?)",
+        r"i[' ]?m\s+(\d{3})\s*(?:cm|tall)",
+        r"(\d{1,2})['\u2019]\s*(\d{1,2})[\"'\u201d]?",   # 5'7 or 5'7"
+    ]:
+        m = re.search(pattern, all_text)
+        if m:
+            if "'" in pattern or "\u2019" in pattern:
+                # Convert feet'inches to cm
+                feet, inches = int(m.group(1)), int(m.group(2))
+                cm = round(feet * 30.48 + inches * 2.54)
+                profile["height"] = f"{cm} cm"
+            else:
+                h = int(m.group(1))
+                if 100 <= h <= 250:
+                    profile["height"] = f"{h} cm"
+            if profile["height"]:
+                break
+
+    # ── Weight ────────────────────────────────────────────
+    for pattern in [
+        r"(\d{2,3})\s*kg",
+        r"weight[:\s\-]+(\d{2,3})\b",
+        r"i weigh\s+(\d{2,3})",
+        r"(\d{2,3})\s*(?:kilos?|kilograms?)",
+        r"weigh(?:s|ing)?\s+(\d{2,3})",
+    ]:
+        m = re.search(pattern, all_text)
+        if m:
+            w = int(m.group(1))
+            if 30 <= w <= 300:
+                profile["weight"] = f"{w} kg"
+                break
+
+    # ── Gender ────────────────────────────────────────────
+    if any(x in all_text for x in ["female", "woman", "girl", "she/her", "i am a woman", "i'm a woman", "i'm female"]):
+        profile["gender"] = "Female"
+    elif any(x in all_text for x in ["male", "man", "boy", "he/him", "i am a man", "i'm a man", "i'm male"]):
+        profile["gender"] = "Male"
+
+    # ── Activity Level ────────────────────────────────────
+    if any(x in all_text for x in ["sedentary", "not very active", "mostly sitting", "desk job", "little exercise"]):
+        profile["activity"] = "Sedentary"
+    elif any(x in all_text for x in ["very active", "highly active", "athlete", "train every day", "workout daily"]):
+        profile["activity"] = "Active"
+    elif any(x in all_text for x in ["moderate", "moderately", "sometimes", "few times a week", "3 times", "4 times"]):
+        profile["activity"] = "Moderate"
+    elif "active" in all_text:
+        profile["activity"] = "Active"
+
+    # ── Goal ──────────────────────────────────────────────
+    for kw, lbl in [
+        ("lose weight","Lose Weight"), ("weight loss","Lose Weight"), ("fat loss","Lose Fat"),
+        ("lose fat","Lose Fat"),       ("burn fat","Lose Fat"),
+        ("build muscle","Build Muscle"),("gain muscle","Build Muscle"),("bulk up","Bulk"),
+        ("bulk","Bulk"),               ("muscle gain","Build Muscle"),
+        ("stay healthy","Stay Healthy"),("be healthy","Stay Healthy"),("get healthy","Stay Healthy"),
+        ("maintain","Maintain"),       ("endurance","Endurance"),      ("stamina","Endurance"),
+        ("get fit","Get Fit"),         ("fitness","Get Fit"),
+    ]:
+        if kw in all_text:
+            profile["goal"] = lbl
+            break
+
+    # ── Diet Preference ───────────────────────────────────
+    if "vegan" in all_text:
+        profile["diet_preference"] = "Vegan"
+    elif any(x in all_text for x in ["non-vegetarian","non veg","nonveg","non-veg","non vegetarian"]):
+        profile["diet_preference"] = "Non-Vegetarian"
+    elif any(x in all_text for x in ["vegetarian","veggie"]):
+        profile["diet_preference"] = "Vegetarian"
+
+    return profile
+
+# ─────────────────────────────────────────────
+# Page Config
+# ─────────────────────────────────────────────
+st.set_page_config(page_title="FitAI Coach", page_icon="🌿", layout="wide",
+                   initial_sidebar_state="expanded")
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Nunito:wght@300;400;500;600;700;800&family=Syne:wght@700;800&display=swap');
+
+:root {
+  --grad-page:   linear-gradient(135deg, #eef2f7 0%, #e8f0eb 40%, #ede8f5 100%);
+  --grad-side:   linear-gradient(160deg, #dce8df 0%, #d4e0ee 60%, #e0d8ef 100%);
+  --surface:     rgba(255,255,255,0.72);
+  --surface2:    rgba(255,255,255,0.55);
+  --border:      rgba(160,190,175,0.35);
+  --border2:     rgba(160,190,175,0.2);
+
+  --sage:        #6b9e7a;
+  --sage-light:  #a8c9b0;
+  --sage-pale:   #e4f0e8;
+  --sage-dark:   #3d6b4f;
+  --blue-soft:   #7ba3c8;
+  --purple-soft: #a48cc4;
+  --text:        #2d3f35;
+  --text-mid:    #567065;
+  --text-muted:  #8aaa96;
+
+  --radius:      16px;
+  --radius-sm:   10px;
+}
+
+* { box-sizing: border-box; }
+html, body, [class*="css"] {
+  font-family: 'Nunito', sans-serif !important;
+  color: var(--text) !important;
+}
+#MainMenu, footer, header { visibility: hidden; }
+.block-container { padding: 0 !important; }
+section[data-testid="stSidebar"] > div:first-child { padding-top: 0 !important; }
+
+/* ══════════ PAGE BACKGROUND ══════════ */
+.stApp {
+  background: var(--grad-page) !important;
+  background-attachment: fixed !important;
+}
+
+/* ══════════ SIDEBAR ══════════ */
+section[data-testid="stSidebar"] {
+  background: var(--grad-side) !important;
+  background-attachment: fixed !important;
+  border-right: 1px solid var(--border) !important;
+  backdrop-filter: blur(12px);
+}
+
+.sb-brand {
+  padding: 26px 22px 18px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+.sb-brand h1 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 800;
+  font-size: 1.45rem;
+  color: var(--sage-dark) !important;
+  margin: 0;
+  letter-spacing: -0.3px;
+}
+.sb-brand p { color: var(--text-muted); font-size: 0.76rem; margin: 4px 0 0; font-weight: 400; }
+
+.sb-section { padding: 0 18px; margin-bottom: 14px; }
+.sb-label {
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 1.6px;
+  margin-bottom: 9px;
+}
+
+/* Profile card */
+.profile-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 2px 16px rgba(107,158,122,0.08);
+}
+.profile-header {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border2);
+  display: flex; align-items: center; gap: 10px;
+  background: rgba(255,255,255,0.4);
+}
+.profile-avatar {
+  width: 34px; height: 34px;
+  background: linear-gradient(135deg, var(--sage-pale), #dde8f5);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 1rem; flex-shrink: 0;
+}
+.profile-name     { font-weight: 700; font-size: 0.88rem; color: var(--text); }
+.profile-name-sub { font-size: 0.68rem; color: var(--text-muted); }
+
+.profile-grid {
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: 1px; background: var(--border2);
+}
+.profile-cell { background: var(--surface2); padding: 8px 12px; }
+.pc-label { font-size: 0.6rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 2px; font-weight: 600; }
+.pc-val   { font-size: 0.82rem; font-weight: 600; color: var(--sage-dark); }
+.pc-empty { font-size: 0.82rem; color: #c5d8cc; }
+
+.profile-goal {
+  padding: 9px 14px;
+  border-top: 1px solid var(--border2);
+  display: flex; align-items: center; gap: 8px;
+  background: rgba(255,255,255,0.3);
+}
+.pg-label { font-size: 0.6rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.8px; font-weight: 600; }
+.pg-val   { font-size: 0.82rem; font-weight: 700; color: var(--sage); }
+.pg-empty { font-size: 0.8rem; color: #c5d8cc; }
+
+/* Progress */
+.prog-wrap {
+  background: rgba(160,190,175,0.2);
+  border-radius: 99px; height: 5px;
+  overflow: hidden; margin: 7px 0 3px;
+}
+.prog-fill {
+  height: 100%; border-radius: 99px;
+  background: linear-gradient(90deg, var(--sage-light), var(--sage));
+  transition: width 0.6s ease;
+}
+
+/* Plan cards */
+.plan-ready-card {
+  background: linear-gradient(135deg, rgba(168,201,176,0.3), rgba(168,201,176,0.15));
+  border: 1px solid var(--sage-light);
+  border-left: 3px solid var(--sage);
+  border-radius: var(--radius-sm);
+  padding: 11px 14px; margin-bottom: 10px;
+  backdrop-filter: blur(8px);
+}
+.prc-title { font-size: 0.8rem; font-weight: 700; color: var(--sage-dark); margin-bottom: 2px; }
+.prc-sub   { font-size: 0.7rem; color: var(--sage); }
+
+.plan-pending-card {
+  background: var(--surface2);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px; margin-bottom: 10px; text-align: center;
+  backdrop-filter: blur(8px);
+}
+.plan-pending-card p { font-size: 0.76rem; color: var(--text-muted); margin: 6px 0 0; }
+
+/* Buttons */
+.stButton > button {
+  background: var(--surface) !important;
+  color: var(--text) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius-sm) !important;
+  font-family: 'Nunito', sans-serif !important;
+  font-weight: 600 !important;
+  font-size: 0.84rem !important;
+  padding: 9px 14px !important;
+  width: 100% !important;
+  transition: all 0.2s !important;
+  backdrop-filter: blur(8px) !important;
+}
+.stButton > button:hover {
+  background: rgba(255,255,255,0.9) !important;
+  border-color: var(--sage-light) !important;
+  color: var(--sage-dark) !important;
+  box-shadow: 0 3px 12px rgba(107,158,122,0.15) !important;
+}
+
+.stDownloadButton > button {
+  background: linear-gradient(135deg, var(--sage), #5a8c6a) !important;
+  color: #ffffff !important;
+  border: none !important;
+  border-radius: var(--radius-sm) !important;
+  font-family: 'Nunito', sans-serif !important;
+  font-weight: 700 !important;
+  font-size: 0.85rem !important;
+  padding: 10px 14px !important;
+  width: 100% !important;
+  transition: all 0.2s !important;
+  box-shadow: 0 2px 10px rgba(107,158,122,0.3) !important;
+}
+.stDownloadButton > button:hover {
+  background: linear-gradient(135deg, #7aad89, #4a7a5a) !important;
+  box-shadow: 0 4px 18px rgba(107,158,122,0.4) !important;
+  transform: translateY(-1px) !important;
+}
+
+/* Expander */
+.streamlit-expanderHeader {
+  background: var(--surface2) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius-sm) !important;
+  color: var(--text-muted) !important;
+  font-size: 0.78rem !important;
+}
+.streamlit-expanderContent {
+  background: var(--surface2) !important;
+  border: 1px solid var(--border) !important;
+  border-top: none !important;
+}
+
+hr { border-color: var(--border) !important; margin: 10px 0 !important; }
+
+/* ══════════ CHAT TOPBAR ══════════ */
+.chat-topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 15px 30px;
+  display: flex; align-items: center; gap: 13px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 1px 10px rgba(107,158,122,0.07);
+}
+.topbar-avatar {
+  width: 38px; height: 38px;
+  background: linear-gradient(135deg, var(--sage-light), var(--blue-soft));
+  border-radius: 11px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 1.05rem; flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(107,158,122,0.25);
+}
+.topbar-title { font-family:'Syne',sans-serif; font-weight:800; font-size:0.96rem; color:var(--text); margin:0; }
+.topbar-sub   { font-size:0.72rem; color:var(--text-muted); margin:2px 0 0; }
+.status-dot {
+  display: inline-block; width: 7px; height: 7px;
+  background: var(--sage);
+  border-radius: 50%;
+  box-shadow: 0 0 6px rgba(107,158,122,0.6);
+  margin-right: 5px;
+}
+
+/* ══════════ CHAT BODY ══════════ */
+.chat-body {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 28px 24px 8px;
+}
+
+/* Welcome */
+.welcome-wrap {
+  text-align: center;
+  padding: 52px 20px 36px;
+  max-width: 460px;
+  margin: 0 auto;
+}
+.welcome-icon {
+  width: 68px; height: 68px;
+  background: linear-gradient(135deg, var(--sage-pale), #dde8f5);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 1.9rem;
+  margin: 0 auto 20px;
+  box-shadow: 0 4px 20px rgba(107,158,122,0.15);
+}
+.welcome-wrap h2 {
+  font-family: 'Syne', sans-serif;
+  font-weight: 800; font-size: 1.65rem;
+  color: var(--text); margin: 0 0 10px; letter-spacing: -0.4px;
+}
+.welcome-wrap p { color: var(--text-mid); font-size: 0.88rem; line-height: 1.65; margin-bottom: 24px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 7px 15px;
+  font-size: 0.79rem;
+  color: var(--text-mid);
+  font-weight: 500;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 1px 4px rgba(107,158,122,0.08);
+}
+
+/* User messages */
+.user-row { display: flex; justify-content: flex-end; margin-bottom: 14px; }
+.user-bubble {
+  background: linear-gradient(135deg, rgba(107,158,122,0.18), rgba(107,158,122,0.1));
+  border: 1px solid rgba(107,158,122,0.3);
+  color: var(--sage-dark);
+  border-radius: 18px 18px 4px 18px;
+  padding: 11px 17px;
+  max-width: 70%;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  font-weight: 500;
+  backdrop-filter: blur(8px);
+}
+
+/* Bot messages */
+div[data-testid="stChatMessage"] {
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 4px 18px 18px 18px !important;
+  padding: 14px 18px !important;
+  margin-bottom: 14px !important;
+  box-shadow: 0 2px 12px rgba(107,158,122,0.07) !important;
+  backdrop-filter: blur(10px) !important;
+  color: var(--text) !important;
+}
+div[data-testid="stChatMessage"] p,
+div[data-testid="stChatMessage"] li { color: var(--text-mid) !important; font-size: 0.88rem !important; line-height: 1.6 !important; }
+div[data-testid="stChatMessage"] h1,
+div[data-testid="stChatMessage"] h2,
+div[data-testid="stChatMessage"] h3 { color: var(--text) !important; font-family: 'Syne', sans-serif !important; }
+div[data-testid="stChatMessage"] strong { color: var(--sage-dark) !important; }
+div[data-testid="stChatMessage"] code  { background: var(--sage-pale) !important; color: var(--sage-dark) !important; border-radius: 4px !important; }
+div[data-testid="stChatMessage"] pre   { background: var(--sage-pale) !important; border: 1px solid var(--border) !important; border-radius: 10px !important; }
+
+/* Plan banner */
+.plan-banner {
+  background: linear-gradient(135deg, rgba(168,201,176,0.25), rgba(168,201,176,0.1));
+  border: 1px solid var(--sage-light);
+  border-left: 3px solid var(--sage);
+  border-radius: var(--radius);
+  padding: 15px 20px;
+  display: flex; align-items: center; gap: 13px;
+  margin: 14px 0;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 2px 12px rgba(107,158,122,0.1);
+}
+.plan-banner-icon { font-size: 1.5rem; }
+.plan-banner-text h4 { font-family:'Syne',sans-serif; font-weight:800; color:var(--sage-dark); margin:0 0 3px; font-size:0.92rem; }
+.plan-banner-text p  { color:var(--sage); font-size:0.76rem; margin:0; }
+
+/* Chat input */
+div[data-testid="stBottom"] {
+  background: var(--surface) !important;
+  border-top: 1px solid var(--border) !important;
+  backdrop-filter: blur(14px) !important;
+}
+.stChatInput textarea {
+  background: rgba(255,255,255,0.7) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 12px !important;
+  color: var(--text) !important;
+  font-family: 'Nunito', sans-serif !important;
+  font-size: 0.88rem !important;
+}
+.stChatInput textarea:focus {
+  border-color: var(--sage-light) !important;
+  box-shadow: 0 0 0 3px rgba(107,158,122,0.12) !important;
+}
+.stChatInput textarea::placeholder { color: var(--text-muted) !important; }
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--sage-light); border-radius: 2px; opacity: 0.5; }
+</style>
+""", unsafe_allow_html=True)
+
+# ─────────────────────────────────────────────
+# Session State
+# ─────────────────────────────────────────────
+if "session_id"       not in st.session_state: st.session_state.session_id       = str(uuid.uuid4())
+if "user_id"          not in st.session_state: st.session_state.user_id          = ""
+if "messages"         not in st.session_state: st.session_state.messages         = []
+if "latest_plan"      not in st.session_state: st.session_state.latest_plan      = None
+if "msg_count"        not in st.session_state: st.session_state.msg_count        = 0
+if "db_profile"       not in st.session_state: st.session_state.db_profile       = {}   # Loaded from DB for returning users
+if "is_returning"     not in st.session_state: st.session_state.is_returning     = False
+
+# ─────────────────────────────────────────────
+# Sidebar
+# ─────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("""
+    <div class="sb-brand">
+      <h1>🌿 FitAI</h1>
+      <p>Personalized fitness intelligence</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── User Identification ──────────────────────
+    st.markdown('<div class="sb-section">', unsafe_allow_html=True)
+    st.markdown('<div class="sb-label">User Identification</div>', unsafe_allow_html=True)
+
+    email_input = st.text_input(
+        "Your Email (unique ID)",
+        placeholder="john@example.com",
+        label_visibility="collapsed",
+        value=st.session_state.user_id,
+    )
+
+    # Email validation helper
+    def is_valid_email(e: str) -> bool:
+        return bool(re.match(r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$", e.strip()))
+
+    if email_input:
+        email_clean = email_input.strip().lower()
+        if not is_valid_email(email_clean):
+            st.markdown(
+                '<div style="color:#c0392b;font-size:0.73rem;margin-top:4px;">⚠️ Please enter a valid email address</div>',
+                unsafe_allow_html=True
+            )
+        elif email_clean != st.session_state.user_id:
+            # New email entered — reset session and fetch profile from DB
+            st.session_state.user_id      = email_clean
+            st.session_state.session_id   = str(uuid.uuid4())
+            st.session_state.messages     = []
+            st.session_state.latest_plan  = None
+            st.session_state.msg_count    = 0
+            st.session_state.is_returning = False
+            st.session_state.db_profile   = {}
+
+            # ── Fetch existing profile from backend ──
+            try:
+                r = requests.get(
+                    API_URL.replace("/chat", "/get_profile"),
+                    params={"user_id": email_clean},
+                    timeout=5
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("found"):
+                        # Normalize to display format
+                        def _fmt_age(v):
+                            return f"{v} yrs" if v and "yrs" not in str(v) else v
+                        def _fmt_height(v):
+                            return f"{v} cm" if v and "cm" not in str(v) else v
+                        def _fmt_weight(v):
+                            return f"{v} kg" if v and "kg" not in str(v) else v
+
+                        st.session_state.db_profile = {
+                            "name":             data.get("name"),
+                            "age":              _fmt_age(data.get("age")),
+                            "gender":           data.get("gender"),
+                            "height":           _fmt_height(data.get("height")),
+                            "weight":           _fmt_weight(data.get("weight")),
+                            "activity":         data.get("activity_level"),
+                            "diet_preference":  data.get("diet_preference"),
+                            "goal":             data.get("goal"),
+                        }
+                        st.session_state.is_returning = True
+            except Exception:
+                pass  # Backend not reachable yet — silently skip
+
+            st.rerun()
+
+    # Show the active ID
+    if st.session_state.user_id:
+        uid_display = st.session_state.user_id
+        st.markdown(
+            f'<div style="font-size:0.68rem;color:var(--text-muted);margin-top:4px;">'
+            f'ID: <code style="font-size:0.65rem;">{uid_display[:28]}{"..." if len(uid_display)>28 else ""}</code></div>',
+            unsafe_allow_html=True
+        )
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+    # Profile
+    st.markdown('<div class="sb-section">', unsafe_allow_html=True)
+    st.markdown('<div class="sb-label">Your Profile</div>', unsafe_allow_html=True)
+
+    # ── Use DB as primary source — fills all fields instantly on login ──
+    db_p = st.session_state.get("db_profile", {})
+    chat_p = extract_profile(st.session_state.messages)
+    profile = {
+        "name":             db_p.get("name")            or chat_p.get("name"),
+        "age":              db_p.get("age")             or chat_p.get("age"),
+        "gender":           db_p.get("gender")          or chat_p.get("gender"),
+        "height":           db_p.get("height")          or chat_p.get("height"),
+        "weight":           db_p.get("weight")          or chat_p.get("weight"),
+        "activity":         db_p.get("activity")        or chat_p.get("activity"),
+        "diet_preference":  db_p.get("diet_preference") or chat_p.get("diet_preference"),
+        # Goal: always use DB as source of truth — never fall back to chat history
+        # because chat history may contain the OLD goal after a goal change
+        "goal":             db_p.get("goal"),
+    }
+
+    # ── Welcome back banner for returning users ──
+    if st.session_state.get("is_returning") and db_p.get("name"):
+        st.markdown(f"""
+        <div style="background:linear-gradient(135deg,rgba(107,158,122,0.2),rgba(123,163,200,0.15));
+                    border:1px solid rgba(107,158,122,0.45);border-left:3px solid #6b9e7a;
+                    border-radius:10px;padding:9px 13px;margin-bottom:10px;">
+          <div style="font-size:0.76rem;font-weight:700;color:#3d6b4f;">👋 Welcome back, {db_p['name']}!</div>
+          <div style="font-size:0.69rem;color:#567065;margin-top:2px;">Your profile has been restored automatically.</div>
+        </div>
+        """, unsafe_allow_html=True)
+    filled  = sum(1 for v in profile.values() if v)
+    pct     = int((filled / len(profile)) * 100)
+    gicon   = "👩" if profile["gender"] == "Female" else ("👨" if profile["gender"] == "Male" else "🧑")
+
+    def val(v):
+        return f'<span class="pc-val">{v}</span>' if v else '<span class="pc-empty">—</span>'
+
+    st.markdown(f"""
+    <div class="profile-card">
+      <div class="profile-header">
+        <div class="profile-avatar">{gicon}</div>
+        <div>
+          <div class="profile-name">{profile['name'] or 'Unknown'}</div>
+          <div class="profile-name-sub">{profile['gender'] or 'Not specified'}</div>
+        </div>
+      </div>
+      <div class="profile-grid">
+        <div class="profile-cell"><div class="pc-label">Age</div>{val(profile['age'])}</div>
+        <div class="profile-cell"><div class="pc-label">Weight</div>{val(profile['weight'])}</div>
+        <div class="profile-cell"><div class="pc-label">Height</div>{val(profile['height'])}</div>
+        <div class="profile-cell"><div class="pc-label">Activity</div>{val(profile['activity'])}</div>
+        <div class="profile-cell" style="grid-column:span 2"><div class="pc-label">Diet</div>{val(profile['diet_preference'])}</div>
+      </div>
+      <div class="profile-goal">
+        <span style="font-size:0.95rem;">🎯</span>
+        <div>
+          <div class="pg-label">Goal</div>
+          {'<div class="pg-val">' + profile['goal'] + '</div>' if profile['goal'] else '<div class="pg-empty">Not set yet</div>'}
+        </div>
+      </div>
+    </div>
+    <div style="font-size:0.66rem; color:var(--text-muted); margin-top:7px;">{filled}/{len(profile)} fields collected</div>
+    <div class="prog-wrap"><div class="prog-fill" style="width:{pct}%;"></div></div>
+    """, unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+    # Plan
+    st.markdown('<div class="sb-section">', unsafe_allow_html=True)
+    st.markdown('<div class="sb-label">Your Plan</div>', unsafe_allow_html=True)
+    if st.session_state.latest_plan:
+        st.markdown("""
+        <div class="plan-ready-card">
+          <div class="prc-title">✅ Plan Generated</div>
+          <div class="prc-sub">Your 7-day plan is ready to download</div>
+        </div>
+        """, unsafe_allow_html=True)
+        st.download_button("⬇  Download Plan (.txt)", data=st.session_state.latest_plan,
+                           file_name=f"fitai_plan_{st.session_state.session_id[:8]}.txt",
+                           mime="text/plain", use_container_width=True, key="sidebar_dl")
+    else:
+        st.markdown("""
+        <div class="plan-pending-card">
+          <div style="font-size:1.3rem;">📋</div>
+          <p>Complete the chat to generate your plan</p>
+        </div>
+        """, unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+    st.markdown('<div class="sb-section">', unsafe_allow_html=True)
+    if st.button("🔄  New Session", use_container_width=True):
+        st.session_state.messages     = []
+        st.session_state.session_id   = str(uuid.uuid4())  # New thread only
+        st.session_state.latest_plan  = None
+        st.session_state.msg_count    = 0
+        st.session_state.is_returning = False
+        # Keep user_id + db_profile — same person, new conversation
+        st.rerun()
+    with st.expander("🛠 Debug"):
+        st.caption(f"Session: `{st.session_state.session_id[:16]}...`")
+        st.caption(f"User ID: `{st.session_state.user_id[:28] if st.session_state.user_id else 'none'}`")
+        st.caption(f"Returning: `{st.session_state.is_returning}`")
+        st.caption(f"DB profile: `{bool(st.session_state.db_profile)}`")
+        st.caption(f"Plan ready: `{st.session_state.latest_plan is not None}`")
+    st.markdown('</div>', unsafe_allow_html=True)
+
+# ─────────────────────────────────────────────
+# Main Chat
+# ─────────────────────────────────────────────
+st.markdown("""
+<div class="chat-topbar">
+  <div class="topbar-avatar">🏋️</div>
+  <div>
+    <div class="topbar-title">Personal Fitness Coach</div>
+    <div class="topbar-sub"><span class="status-dot"></span>AI-powered · Personalized plans · Real-time guidance</div>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+st.markdown('<div class="chat-body">', unsafe_allow_html=True)
+
+if not st.session_state.messages:
+    st.markdown("""
+    <div class="welcome-wrap">
+      <div class="welcome-icon">🌿</div>
+      <h2>Your AI Fitness Coach</h2>
+      <p>Tell me about yourself and I'll build a personalized 7-day workout & diet plan tailored to your goals, body, and lifestyle.</p>
+      <div class="chips">
+        <span class="chip">💪 Build muscle</span>
+        <span class="chip">🏃 Lose weight</span>
+        <span class="chip">🧘 Stay healthy</span>
+        <span class="chip">⚡ More energy</span>
+        <span class="chip">🎯 Custom goal</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+for msg in st.session_state.messages:
+    if msg["role"] == "user":
+        st.markdown(f"""
+        <div class="user-row">
+          <div class="user-bubble">{msg["content"]}</div>
+        </div>
+        """, unsafe_allow_html=True)
+    else:
+        with st.chat_message("assistant", avatar="🌿"):
+            st.markdown(msg["content"])
+
+st.markdown('</div>', unsafe_allow_html=True)
+
+if st.session_state.latest_plan:
+    st.markdown("""
+    <div class="plan-banner">
+      <div class="plan-banner-icon">🎉</div>
+      <div class="plan-banner-text">
+        <h4>Your 7-day plan is ready!</h4>
+        <p>Download from the sidebar or use the button below</p>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.download_button("📄  Download My Plan", data=st.session_state.latest_plan,
+                       file_name=f"fitai_plan_{st.session_state.session_id[:8]}.txt",
+                       mime="text/plain", use_container_width=True, key="inline_dl")
+
+# ─────────────────────────────────────────────
+# Input
+# ─────────────────────────────────────────────
+user_input = st.chat_input("Share your name, age, weight, height, goal…")
+
+if user_input:
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    st.session_state.msg_count += 1
+
+    # Send is_returning=True only on the very first message of a returning user's session
+    # After that, treat as a normal conversation (goal already re-confirmed by bot)
+    send_returning_flag = st.session_state.get("is_returning", False) and st.session_state.msg_count == 1
+
+    with st.spinner("Thinking…"):
+        try:
+            resp = requests.post(API_URL,
+                json={
+                    "session_id":   st.session_state.session_id,
+                    "user_id":      st.session_state.user_id,
+                    "message":      user_input,
+                    "is_returning": send_returning_flag,
+                },
+                timeout=90)
+            resp.raise_for_status()
+            bot_reply = resp.json().get("reply", "No reply received.")
+            if is_plan_response(bot_reply):
+                st.session_state.latest_plan = bot_reply
+            # Always refresh db_profile so sidebar stays in sync
+            if st.session_state.user_id:
+                try:
+                    pr = requests.get(API_URL.replace("/chat", "/get_profile"),
+                                      params={"user_id": st.session_state.user_id}, timeout=5)
+                    if pr.status_code == 200:
+                        pd = pr.json()
+                        if pd.get("found"):
+                            def _fa(v): return f"{v} yrs" if v and "yrs" not in str(v) else v
+                            def _fh(v): return f"{v} cm"  if v and "cm"  not in str(v) else v
+                            def _fw(v): return f"{v} kg"  if v and "kg"  not in str(v) else v
+                            st.session_state.db_profile = {
+                                "name":             pd.get("name"),
+                                "age":              _fa(pd.get("age")),
+                                "gender":           pd.get("gender"),
+                                "height":           _fh(pd.get("height")),
+                                "weight":           _fw(pd.get("weight")),
+                                "activity":         pd.get("activity_level"),
+                                "diet_preference":  pd.get("diet_preference"),
+                                "goal":             pd.get("goal"),
+                            }
+                except Exception:
+                    pass
+        except requests.exceptions.ConnectionError:
+            bot_reply = "⚠️ Can't connect. Run: `uvicorn fast:app --reload`"
+        except requests.exceptions.Timeout:
+            bot_reply = "⏳ Timed out — please try again."
+        except Exception as e:
+            bot_reply = f"⚠️ Error: {e}"
+
+    st.session_state.messages.append({"role": "assistant", "content": bot_reply})
+    st.rerun()
