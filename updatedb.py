@@ -1,22 +1,45 @@
 from sqlalchemy.orm import Session
 from modeldb import User, Plan
 
+# FIX: use sentinel to distinguish "not provided" from intentional None/clear
+_UNSET = object()
+
 def create_or_update_user(db: Session, session_id: str, user_id: str, profile: dict):
-    """Find user by stable user_id (email) and update, or create if new."""
+    """
+    Find user by stable user_id (email) and update, or create if new.
+
+    FIX: fields explicitly set to None in profile dict now CLEAR the DB column.
+    Previously, None values were silently skipped — this broke goal clearing
+    for returning users who want a new goal, and prevented stage resets.
+
+    Rule:
+      - Key missing from dict  → don't touch that column
+      - Key present, value=""  → skip (empty string, probably accidental)
+      - Key present, value=None → SET column to None (intentional clear)
+      - Key present, value=x   → SET column to x
+    """
     user = db.query(User).filter(User.user_id == user_id).first()
     if user:
         user.session_id = session_id
         for key, value in profile.items():
-            if value: setattr(user, key, value)
+            if value == "":
+                continue          # skip empty strings — accidental
+            # None is allowed — it clears the column intentionally
+            setattr(user, key, value)
     else:
-        user = User(session_id=session_id, user_id=user_id, **profile)
+        # On creation, filter out None values so defaults apply
+        clean = {k: v for k, v in profile.items() if v is not None and v != ""}
+        user = User(session_id=session_id, user_id=user_id, **clean)
         db.add(user)
     db.commit()
     db.refresh(user)
     return user
 
-def get_user(db: Session, session_id: str):
-    return db.query(User).filter(User.session_id == session_id).first()
+
+def get_user(db: Session, user_id: str):
+    """Fetch user by persistent user_id (email)."""
+    return db.query(User).filter(User.user_id == user_id).first()
+
 
 def save_plan(db: Session, session_id: str, user_id: str, plan_text: str, name: str):
     """Save a new plan entry. Each generation creates a new record (full history kept)."""
@@ -25,9 +48,11 @@ def save_plan(db: Session, session_id: str, user_id: str, plan_text: str, name: 
     db.commit()
     return plan
 
+
 def get_latest_plan_by_identity(db: Session, user_id: str, name: str):
     """Fetch the most recent plan for this user by both user_id and name."""
-    if not name or not user_id: return None
+    if not name or not user_id:
+        return None
     return (
         db.query(Plan)
         .filter(Plan.user_id == user_id, Plan.name == name)

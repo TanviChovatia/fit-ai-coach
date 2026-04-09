@@ -14,7 +14,7 @@ load_dotenv()
 
 # ── System Prompt ──────────────────────────────────────────────────────────────
 def load_system_prompt():
-    prompt_path = Path("prompt/sys1.txt")
+    prompt_path = Path("prompt/system.txt")
     return prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else (
         "You are a helpful AI Fitness Assistant. Use chat history to avoid repeating questions."
     )
@@ -37,52 +37,41 @@ def bmi_calculator(weight: float, height: float) -> str:
 
 
 @tool
-def calorie_calculator(age: int, weight: float, height: float, activity_level: str) -> str:
-    """Calculate daily maintenance calories. activity_level: sedentary, moderate, active."""
-    bmr = 10 * float(weight) + 6.25 * float(height) - 5 * int(age) + 5
+def calorie_calculator(age: int, weight: float, height: float, activity_level: str, gender: str = "male") -> str:
+    """
+    Calculate daily maintenance calories using Mifflin-St Jeor formula.
+    weight in kg, height in cm.
+    activity_level: sedentary, moderate, active.
+    gender: male or female.
+    """
+    # FIX: use correct BMR formula based on gender
+    if gender.lower() in ("female", "f", "woman", "girl"):
+        bmr = 10 * float(weight) + 6.25 * float(height) - 5 * int(age) - 161
+    else:
+        bmr = 10 * float(weight) + 6.25 * float(height) - 5 * int(age) + 5
+
     mult = {"sedentary": 1.2, "moderate": 1.55, "active": 1.725}
     calories = bmr * mult.get(activity_level.lower(), 1.2)
     return f"Estimated daily maintenance calories: {round(calories)} kcal"
 
 
-# ── State — summary field added for Middleware 1 (Summarization) ───────────────
+# ── State ──────────────────────────────────────────────────────────────────────
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
-    summary: str   # stores compressed history of old messages
+    summary: str
 
 
 # ── create_agent ───────────────────────────────────────────────────────────────
 def create_agent(model: str, tools: list, prompt: str):
-    """
-    Custom create_agent built from scratch using StateGraph.
-    prompt= passed once at agent creation, exactly like create_react_agent.
-
-    Usage:
-        agent = create_agent(
-            model="llama-3.1-8b-instant",
-            tools=[bmi_calculator, calorie_calculator],
-            prompt="You are a helpful assistant",
-        )
-        agent.invoke({"messages": [{"role": "user", "content": "..."}]})
-    """
-
     llm = ChatGroq(model=model, temperature=0.7)
     tools_map = {t.name: t for t in tools}
     llm_with_tools = llm.bind_tools(tools)
     memory = MemorySaver()
 
-    # system prompt set ONCE here at graph creation — same as create_react_agent
     system_message = SystemMessage(content=prompt)
 
-    # ── Middleware 1 Helper: Summarization ─────────────────────────────────────
     def summarize_messages(messages: list, existing_summary: str) -> str:
-        """
-        Compresses old messages into a short paragraph.
-        Preserves: name, age, gender, height, weight,
-                   activity level, goal, diet, medical conditions.
-        """
         if existing_summary:
-            # extend existing summary with new messages
             summary_prompt = (
                 f"Previous summary: {existing_summary}\n\n"
                 f"New messages:\n"
@@ -93,7 +82,6 @@ def create_agent(model: str, tools: list, prompt: str):
                 "goal, diet preference, medical conditions."
             )
         else:
-            # first time summarizing
             summary_prompt = (
                 f"Summarize this fitness chatbot conversation in 3-4 sentences.\n"
                 f"Focus only on: name, age, gender, height, weight, "
@@ -101,40 +89,30 @@ def create_agent(model: str, tools: list, prompt: str):
                 f"Messages:\n"
                 f"{chr(10).join([f'{m.type}: {m.content}' for m in messages])}"
             )
-
         response = llm.invoke([HumanMessage(content=summary_prompt)])
         return response.content
 
-    # ── Node 1: call LLM — Middleware 1: Summarization ────────────────────────
     def call_llm(state: AgentState):
         messages = state["messages"]
         summary = state.get("summary", "")
 
-        # trigger summarization when conversation exceeds 10 messages
         if len(messages) > 10:
-            # split: old messages to summarize, recent 4 to keep as-is
             old_messages = messages[:-4]
             recent_messages = messages[-4:]
-
-            # compress old messages into summary
             summary = summarize_messages(old_messages, summary)
-
-            # replace old messages with 1 summary message + recent messages
             summary_message = SystemMessage(
                 content=f"[Conversation Summary]: {summary}"
             )
             messages_to_send = [system_message, summary_message] + recent_messages
         else:
-            # conversation still short — send everything normally
             messages_to_send = [system_message] + messages
 
         response = llm_with_tools.invoke(messages_to_send)
         return {
             "messages": [response],
-            "summary": summary      # persist updated summary in state
+            "summary": summary
         }
 
-    # ── Node 2: call tools — Middleware 2: Tool Error Handling ─────────────────
     def call_tools(state: AgentState):
         last_message = state["messages"][-1]
         tool_results = []
@@ -143,7 +121,6 @@ def create_agent(model: str, tools: list, prompt: str):
                 tool_fn = tools_map[tool_call["name"]]
                 result = tool_fn.invoke(tool_call["args"])
             except Exception as e:
-                # instead of crashing, return friendly message back to LLM
                 result = f"Tool {tool_call['name']} failed: {str(e)}. Ask user to provide valid inputs."
             tool_results.append(
                 ToolMessage(
@@ -153,14 +130,12 @@ def create_agent(model: str, tools: list, prompt: str):
             )
         return {"messages": tool_results}
 
-    # ── Router: go to tools or end ─────────────────────────────────────────────
     def should_continue(state: AgentState):
         last_message = state["messages"][-1]
         if hasattr(last_message, "tool_calls") and last_message.tool_calls:
             return "call_tools"
         return END
 
-    # ── Build graph ────────────────────────────────────────────────────────────
     graph = StateGraph(AgentState)
     graph.add_node("call_llm", call_llm)
     graph.add_node("call_tools", call_tools)
@@ -171,7 +146,6 @@ def create_agent(model: str, tools: list, prompt: str):
     return graph.compile(checkpointer=memory)
 
 
-# ── Instantiate agent — prompt= passed once, just like create_react_agent ──────
 agent = create_agent(
     model="llama-3.1-8b-instant",
     tools=[bmi_calculator, calorie_calculator],
@@ -181,10 +155,12 @@ agent = create_agent(
 
 # ── chat_reply ─────────────────────────────────────────────────────────────────
 async def chat_reply(user_message: str, thread_id: str, db_profile: dict) -> str:
-    """Standard conversational turn using thread-based memory."""
     config = {"configurable": {"thread_id": thread_id}}
     known_data = {k: v for k, v in db_profile.items() if v}
-    context = f"CURRENT_DB_DATA (already collected, do NOT ask again): {known_data}\n\nUser Message: {user_message}"
+    context = (
+        f"CURRENT_DB_DATA (already collected, do NOT ask again): {known_data}\n\n"
+        f"User Message: {user_message}"
+    )
     result = await agent.ainvoke(
         {"messages": [HumanMessage(content=context)]},
         config=config
@@ -193,39 +169,64 @@ async def chat_reply(user_message: str, thread_id: str, db_profile: dict) -> str
 
 
 # ── generate_full_plan ─────────────────────────────────────────────────────────
+# FIX: added medical_restrictions and medical_tips parameters
+# FIX: medical conditions are injected firmly into every plan prompt
 async def generate_full_plan(
     profile: dict,
     thread_id: str,
     old_plan_text: str = None,
-    modification_request: str = None
+    modification_request: str = None,
+    medical_restrictions: list = None,
+    medical_tips: list = None,
 ) -> str:
     config = {"configurable": {"thread_id": thread_id}}
 
+    # FIX: build a firm medical block that is injected into every prompt
+    medical_block = ""
+    if medical_restrictions:
+        lines = "\n".join(f"  - {r}" for r in medical_restrictions)
+        medical_block += (
+            f"\n\n⚠️ MEDICAL RESTRICTIONS — follow strictly in every meal and workout, NO exceptions:\n"
+            f"{lines}"
+        )
+    if medical_tips:
+        lines = "\n".join(f"  - {t}" for t in medical_tips)
+        medical_block += (
+            f"\n\nMedical tips to incorporate throughout the plan:\n"
+            f"{lines}"
+        )
+    if medical_block:
+        medical_block += (
+            "\n\nEVERY meal in the 7-day plan MUST comply with the above medical restrictions. "
+            "Double-check each meal before including it. "
+            "Do NOT suggest any food or exercise that violates these restrictions."
+        )
+
+    # FIX: pass gender to calorie_calculator via profile so BMR is correct
+    gender_note = f"\nUser gender is {profile.get('gender', 'unknown')} — pass this to calorie_calculator."
+
     if old_plan_text and modification_request:
-        # User kept same goal but wants specific changes
         prompt = (
-            f"Profile: {profile}.\n\n"
+            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
             f"PREVIOUS PLAN:\n{old_plan_text}\n\n"
             f"USER FEEDBACK / REQUESTED CHANGES:\n{modification_request}\n\n"
             "Based on the user's feedback and the problems they faced, generate a fully UPDATED 7-day plan. "
-            "Address every concern they mentioned. Recalculate BMI and calories if needed. "
+            "Address every concern they mentioned. Recalculate BMI and calories using the tools. "
             "Format with clear markdown sections:\n"
             "## What Changed\n## BMI Score\n## Daily Calories\n"
             "## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"
         )
     elif old_plan_text and not modification_request:
-        # Returning user with new goal — start fresh (ignore old plan)
         prompt = (
-            f"Profile: {profile}.\n\n"
+            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
             "Generate a complete NEW 7-day fitness and meal plan for this updated goal. "
             "Use the tools to calculate BMI and daily calories. "
             "Format with clear markdown sections:\n"
             "## BMI Score\n## Daily Calories\n## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"
         )
     else:
-        # Brand new user — fresh plan
         prompt = (
-            f"Profile: {profile}.\n\n"
+            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
             "Using the tools available, calculate BMI and daily calories, then generate "
             "a complete 7-day fitness and meal plan. Format with clear markdown sections:\n"
             "## BMI Score\n## Daily Calories\n## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"

@@ -1,3 +1,4 @@
+
 import streamlit as st
 import requests
 import uuid
@@ -461,21 +462,6 @@ div[data-testid="stChatMessage"] strong { color: var(--sage-dark) !important; }
 div[data-testid="stChatMessage"] code  { background: var(--sage-pale) !important; color: var(--sage-dark) !important; border-radius: 4px !important; }
 div[data-testid="stChatMessage"] pre   { background: var(--sage-pale) !important; border: 1px solid var(--border) !important; border-radius: 10px !important; }
 
-/* Plan banner */
-.plan-banner {
-  background: linear-gradient(135deg, rgba(168,201,176,0.25), rgba(168,201,176,0.1));
-  border: 1px solid var(--sage-light);
-  border-left: 3px solid var(--sage);
-  border-radius: var(--radius);
-  padding: 15px 20px;
-  display: flex; align-items: center; gap: 13px;
-  margin: 14px 0;
-  backdrop-filter: blur(10px);
-  box-shadow: 0 2px 12px rgba(107,158,122,0.1);
-}
-.plan-banner-icon { font-size: 1.5rem; }
-.plan-banner-text h4 { font-family:'Syne',sans-serif; font-weight:800; color:var(--sage-dark); margin:0 0 3px; font-size:0.92rem; }
-.plan-banner-text p  { color:var(--sage); font-size:0.76rem; margin:0; }
 
 /* Chat input */
 div[data-testid="stBottom"] {
@@ -704,12 +690,6 @@ with st.sidebar:
         st.session_state.is_returning = False
         # Keep user_id + db_profile — same person, new conversation
         st.rerun()
-    with st.expander("🛠 Debug"):
-        st.caption(f"Session: `{st.session_state.session_id[:16]}...`")
-        st.caption(f"User ID: `{st.session_state.user_id[:28] if st.session_state.user_id else 'none'}`")
-        st.caption(f"Returning: `{st.session_state.is_returning}`")
-        st.caption(f"DB profile: `{bool(st.session_state.db_profile)}`")
-        st.caption(f"Plan ready: `{st.session_state.latest_plan is not None}`")
     st.markdown('</div>', unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
@@ -756,19 +736,6 @@ for msg in st.session_state.messages:
 
 st.markdown('</div>', unsafe_allow_html=True)
 
-if st.session_state.latest_plan:
-    st.markdown("""
-    <div class="plan-banner">
-      <div class="plan-banner-icon">🎉</div>
-      <div class="plan-banner-text">
-        <h4>Your 7-day plan is ready!</h4>
-        <p>Download from the sidebar or use the button below</p>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-    st.download_button("📄  Download My Plan", data=st.session_state.latest_plan,
-                       file_name=f"fitai_plan_{st.session_state.session_id[:8]}.txt",
-                       mime="text/plain", use_container_width=True, key="inline_dl")
 
 # ─────────────────────────────────────────────
 # Input
