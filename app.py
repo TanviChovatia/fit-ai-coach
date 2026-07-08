@@ -19,6 +19,36 @@ def is_plan_response(text: str) -> bool:
     lower = text.lower()
     return sum(1 for kw in PLAN_KEYWORDS_LOWER if kw in lower) >= 2
 
+def split_plan_sections(plan_text: str):
+    sections = {
+        "summary": "",
+        "diet": "",
+        "workout": "",
+        "tips": "",
+        "safety": ""
+    }
+
+    current = None
+
+    for line in plan_text.splitlines():
+        l = line.lower()
+
+        if "bmi score" in l or "daily calorie" in l or "macronutrient" in l:
+            current = "summary"
+        elif "diet plan" in l:
+            current = "diet"
+        elif "workout" in l:
+            current = "workout"
+        elif "hydration" in l or "tips" in l:
+            current = "tips"
+        elif "safety" in l:
+            current = "safety"
+
+        if current:
+            sections[current] += line + "\n"
+
+    return sections
+
 def extract_profile(messages: list) -> dict:
     """
     Parse profile fields from ALL messages (user + bot).
@@ -28,9 +58,19 @@ def extract_profile(messages: list) -> dict:
       - "165cm"  /  "5'5"  /  "165 cm tall"
       - Bot confirmations: "Great, so you're 25 years old"
     """
-    profile = {"name": None, "age": None, "gender": None,
-               "height": None, "weight": None, "activity": None, "goal": None,
-               "diet_preference": None}
+    profile = {
+        "name": None,
+        "age": None,
+        "gender": None,
+        "height": None,
+        "weight": None,
+        "activity": None,
+        "goal": None,
+        "diet_preference": None,
+        "preferred_cuisine": None,
+        "wake_up_time": None,
+        "sleep_time": None,
+    }
 
     # Use ALL messages for context (bot confirms what user said)
     all_text  = " ".join(m["content"] for m in messages).lower()
@@ -562,14 +602,17 @@ with st.sidebar:
                             return f"{v} kg" if v and "kg" not in str(v) else v
 
                         st.session_state.db_profile = {
-                            "name":             data.get("name"),
-                            "age":              _fmt_age(data.get("age")),
-                            "gender":           data.get("gender"),
-                            "height":           _fmt_height(data.get("height")),
-                            "weight":           _fmt_weight(data.get("weight")),
-                            "activity":         data.get("activity_level"),
-                            "diet_preference":  data.get("diet_preference"),
-                            "goal":             data.get("goal"),
+                            "name":              data.get("name"),
+                            "age":               _fmt_age(data.get("age")),
+                            "gender":            data.get("gender"),
+                            "height":            _fmt_height(data.get("height")),
+                            "weight":            _fmt_weight(data.get("weight")),
+                            "activity":          data.get("activity_level"),
+                            "diet_preference":   data.get("diet_preference"),
+                            "goal":              data.get("goal"),
+                            "preferred_cuisine": data.get("preferred_cuisine"),
+                            "wake_up_time":      data.get("wake_up_time"),
+                            "sleep_time":        data.get("sleep_time"),
                         }
                         st.session_state.is_returning = True
             except Exception:
@@ -597,16 +640,17 @@ with st.sidebar:
     db_p = st.session_state.get("db_profile", {})
     chat_p = extract_profile(st.session_state.messages)
     profile = {
-        "name":             db_p.get("name")            or chat_p.get("name"),
-        "age":              db_p.get("age")             or chat_p.get("age"),
-        "gender":           db_p.get("gender")          or chat_p.get("gender"),
-        "height":           db_p.get("height")          or chat_p.get("height"),
-        "weight":           db_p.get("weight")          or chat_p.get("weight"),
-        "activity":         db_p.get("activity")        or chat_p.get("activity"),
-        "diet_preference":  db_p.get("diet_preference") or chat_p.get("diet_preference"),
-        # Goal: always use DB as source of truth — never fall back to chat history
-        # because chat history may contain the OLD goal after a goal change
-        "goal":             db_p.get("goal"),
+        "name": db_p.get("name") or chat_p.get("name"),
+        "age": db_p.get("age") or chat_p.get("age"),
+        "gender": db_p.get("gender") or chat_p.get("gender"),
+        "height": db_p.get("height") or chat_p.get("height"),
+        "weight": db_p.get("weight") or chat_p.get("weight"),
+        "activity": db_p.get("activity") or db_p.get("activity_level") or chat_p.get("activity"),
+        "diet_preference": db_p.get("diet_preference") or chat_p.get("diet_preference"),
+        "goal": db_p.get("goal") or chat_p.get("goal"),
+        "preferred_cuisine": db_p.get("preferred_cuisine"),
+        "wake_up_time": db_p.get("wake_up_time"),
+        "sleep_time": db_p.get("sleep_time"),
     }
 
     # ── Welcome back banner for returning users ──
@@ -640,7 +684,10 @@ with st.sidebar:
         <div class="profile-cell"><div class="pc-label">Weight</div>{val(profile['weight'])}</div>
         <div class="profile-cell"><div class="pc-label">Height</div>{val(profile['height'])}</div>
         <div class="profile-cell"><div class="pc-label">Activity</div>{val(profile['activity'])}</div>
-        <div class="profile-cell" style="grid-column:span 2"><div class="pc-label">Diet</div>{val(profile['diet_preference'])}</div>
+        <div class="profile-cell"><div class="pc-label">Diet</div>{val(profile['diet_preference'])}</div>
+        <div class="profile-cell"><div class="pc-label">Cuisine</div>{val(profile['preferred_cuisine'])}</div>
+        <div class="profile-cell"><div class="pc-label">Wake Up</div>{val(profile['wake_up_time'])}</div>
+        <div class="profile-cell"><div class="pc-label">Sleep</div>{val(profile['sleep_time'])}</div>
       </div>
       <div class="profile-goal">
         <span style="font-size:0.95rem;">🎯</span>
@@ -732,7 +779,32 @@ for msg in st.session_state.messages:
         """, unsafe_allow_html=True)
     else:
         with st.chat_message("assistant", avatar="🌿"):
-            st.markdown(msg["content"])
+ 
+            if msg.get("is_plan", False):
+                sections = split_plan_sections(msg["content"])
+
+                if sections["summary"]:
+                    with st.expander("📊 BMI & Calories", expanded=True):
+                        st.markdown(sections["summary"])
+
+                if sections["diet"]:
+                    with st.expander("🍽 7-Day Diet Plan"):
+                        st.markdown(sections["diet"])
+
+                if sections["workout"]:
+                    with st.expander("🏋️ Weekly Workout Routine"):
+                        st.markdown(sections["workout"])
+
+                if sections["tips"]:
+                    with st.expander("💧 Hydration & Recovery Tips"):
+                        st.markdown(sections["tips"])
+
+                if sections["safety"]:
+                    with st.expander("⚠️ Safety Disclaimer"):
+                        st.markdown(sections["safety"])
+
+            else:
+                st.markdown(msg["content"])
 
 st.markdown('</div>', unsafe_allow_html=True)
 
@@ -750,6 +822,7 @@ if user_input:
     # After that, treat as a normal conversation (goal already re-confirmed by bot)
     send_returning_flag = st.session_state.get("is_returning", False) and st.session_state.msg_count == 1
 
+    is_plan = False
     with st.spinner("Thinking…"):
         try:
             resp = requests.post(API_URL,
@@ -761,8 +834,10 @@ if user_input:
                 },
                 timeout=90)
             resp.raise_for_status()
-            bot_reply = resp.json().get("reply", "No reply received.")
-            if is_plan_response(bot_reply):
+            res_data = resp.json()
+            bot_reply = res_data.get("reply", "No reply received.")
+            is_plan = res_data.get("is_plan", False)
+            if is_plan:
                 st.session_state.latest_plan = bot_reply
             # Always refresh db_profile so sidebar stays in sync
             if st.session_state.user_id:
@@ -776,14 +851,17 @@ if user_input:
                             def _fh(v): return f"{v} cm"  if v and "cm"  not in str(v) else v
                             def _fw(v): return f"{v} kg"  if v and "kg"  not in str(v) else v
                             st.session_state.db_profile = {
-                                "name":             pd.get("name"),
-                                "age":              _fa(pd.get("age")),
-                                "gender":           pd.get("gender"),
-                                "height":           _fh(pd.get("height")),
-                                "weight":           _fw(pd.get("weight")),
-                                "activity":         pd.get("activity_level"),
-                                "diet_preference":  pd.get("diet_preference"),
-                                "goal":             pd.get("goal"),
+                                "name":              pd.get("name"),
+                                "age":               _fa(pd.get("age")),
+                                "gender":            pd.get("gender"),
+                                "height":            _fh(pd.get("height")),
+                                "weight":            _fw(pd.get("weight")),
+                                "activity":          pd.get("activity_level"),
+                                "diet_preference":   pd.get("diet_preference"),
+                                "goal":              pd.get("goal"),
+                                "preferred_cuisine": pd.get("preferred_cuisine"),
+                                "wake_up_time":      pd.get("wake_up_time"),
+                                "sleep_time":        pd.get("sleep_time"),
                             }
                 except Exception:
                     pass
@@ -794,5 +872,5 @@ if user_input:
         except Exception as e:
             bot_reply = f"⚠️ Error: {e}"
 
-    st.session_state.messages.append({"role": "assistant", "content": bot_reply})
+    st.session_state.messages.append({"role": "assistant", "content": bot_reply, "is_plan": is_plan})
     st.rerun()

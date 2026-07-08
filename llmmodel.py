@@ -1,4 +1,7 @@
 import os
+import re
+import json
+import asyncio
 from pathlib import Path
 from langchain_groq import ChatGroq
 from langchain.tools import tool
@@ -6,6 +9,7 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph.message import add_messages
 from langchain_core.messages import HumanMessage, ToolMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from typing import Annotated, TypedDict
 from dotenv import load_dotenv
 
@@ -55,6 +59,64 @@ def calorie_calculator(age: int, weight: float, height: float, activity_level: s
     return f"Estimated daily maintenance calories: {round(calories)} kcal"
 
 
+def extract_profile_fields_via_llm(msg: str) -> dict:
+    prompt = f"""
+Analyze the following user message and extract any fitness profile details they have mentioned.
+Return a JSON object containing ONLY the fields that are clearly present in the message. Do not guess or include fields not mentioned.
+
+Allowed fields and format:
+- name: string (Capitalized name)
+- age: string (digits only, e.g. "30")
+- gender: string ("Male" or "Female")
+- height: string (digits in cm, e.g. "180")
+- weight: string (digits in kg, e.g. "80")
+- activity_level: string ("Sedentary", "Moderate", or "Active")
+- goal: string (e.g. "lose weight", "build muscle")
+- diet_preference: string ("Vegetarian", "Non-Vegetarian", or "Vegan")
+- workout_experience: string ("Beginner", "Intermediate", or "Advanced")
+- available_time: string (e.g. "45 min", "60 min")
+- food_allergies: string (e.g. "peanut", "milk", "None")
+- meal_frequency: string (number of meals, e.g. "3", "4")
+- preferred_cuisine: string (e.g. "Indian", "Italian")
+- workout_location: string ("Gym" or "Home")
+- wake_up_time: string (e.g. "7:00 AM")
+- sleep_time: string (e.g. "11:00 PM")
+- additional_details: string (any medical conditions like "diabetes", "high BP", "None")
+
+CRITICAL RULES:
+1. Do NOT guess any field. Only extract fields if they are explicitly mentioned in the user message.
+2. For 'name', only extract it if the user explicitly says their name (e.g., 'My name is X', 'I am X', 'call me X'). Do NOT extract adjectives, cuisines, or locations (e.g. 'Gujarati', 'Gym') as names.
+3. If a field is not explicitly mentioned, do NOT include it in the JSON output at all.
+
+Return ONLY valid JSON. If no fields are found, return {{}}.
+
+User message: "{msg}"
+"""
+    try:
+        llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.0)
+        response = llm.invoke([HumanMessage(content=prompt)])
+        content = response.content.strip()
+        
+        # Robust regex parsing for JSON block
+        json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL | re.IGNORECASE)
+        if json_match:
+            json_str = json_match.group(1).strip()
+        else:
+            braces_match = re.search(r"(\{.*?\})", content, re.DOTALL)
+            json_str = braces_match.group(1).strip() if braces_match else content.strip()
+            
+        data = json.loads(json_str)
+        allowed = [
+            "name", "age", "gender", "height", "weight", "activity_level",
+            "goal", "diet_preference", "workout_experience", "available_time",
+            "food_allergies", "meal_frequency", "preferred_cuisine",
+            "workout_location", "wake_up_time", "sleep_time", "additional_details"
+        ]
+        return {k: str(v) for k, v in data.items() if k in allowed and v is not None}
+    except Exception:
+        return {}
+
+
 # ── State ──────────────────────────────────────────────────────────────────────
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
@@ -79,13 +141,18 @@ def create_agent(model: str, tools: list, prompt: str):
                 "Update the summary to include new information. "
                 "Keep it under 5 sentences. Focus only on: "
                 "name, age, gender, height, weight, activity level, "
-                "goal, diet preference, medical conditions."
-            )
+                "goal, diet preference, workout experience, available time, "
+                "food allergies, meal frequency, preferred cuisine, "
+                "workout location, wake-up time, sleep time, medical conditions."
+                            )
         else:
             summary_prompt = (
                 f"Summarize this fitness chatbot conversation in 3-4 sentences.\n"
-                f"Focus only on: name, age, gender, height, weight, "
-                f"activity level, goal, diet preference, medical conditions.\n\n"
+                "Keep it under 5 sentences. Focus only on: "
+                "name, age, gender, height, weight, activity level, "
+                "goal, diet preference, workout experience, available time, "
+                "food allergies, meal frequency, preferred cuisine, "
+                "workout location, wake-up time, sleep time, medical conditions."
                 f"Messages:\n"
                 f"{chr(10).join([f'{m.type}: {m.content}' for m in messages])}"
             )
@@ -168,9 +235,213 @@ async def chat_reply(user_message: str, thread_id: str, db_profile: dict) -> str
     return result["messages"][-1].content
 
 
-# ── generate_full_plan ─────────────────────────────────────────────────────────
-# FIX: added medical_restrictions and medical_tips parameters
-# FIX: medical conditions are injected firmly into every plan prompt
+# ── plan prompt helpers ───────────────────────────────────────────────────────
+def _build_medical_block(medical_restrictions: list | None = None, medical_tips: list | None = None) -> str:
+    medical_block = ""
+    if medical_restrictions:
+        lines = "\n".join(f"- {r}" for r in medical_restrictions)
+        medical_block += f"\nMEDICAL RESTRICTIONS:\n{lines}"
+
+    if medical_tips:
+        lines = "\n".join(f"- {t}" for t in medical_tips)
+        medical_block += f"\nMEDICAL TIPS:\n{lines}"
+
+    return medical_block
+
+
+def _build_profile_context(profile: dict, medical_restrictions: list | None = None, medical_tips: list | None = None) -> str:
+    medical_block = _build_medical_block(medical_restrictions, medical_tips)
+    return f"""
+User Profile:
+- Age: {profile.get('age')}
+- Gender: {profile.get('gender')}
+- Height: {profile.get('height')}
+- Weight: {profile.get('weight')}
+- Activity: {profile.get('activity')}
+- Goal: {profile.get('goal')}
+- Diet: {profile.get('diet_preference')}
+- Cuisine: {profile.get('preferred_cuisine')}
+- Allergies: {profile.get('food_allergies')}
+- Meals per day: {profile.get('meal_frequency')}
+- Wake time: {profile.get('wake_up_time')}
+- Sleep time: {profile.get('sleep_time')}
+- Workout location: {profile.get('workout_location')}
+- Workout experience: {profile.get('workout_experience')}
+- Available time: {profile.get('available_time')}
+
+{medical_block}
+"""
+
+
+def _build_global_rules() -> str:
+    return """
+STRICT RULES:
+- Follow preferred cuisine strongly.
+- Do NOT generate generic diet if cuisine is given.
+- Respect diet type (veg/non-veg/vegan).
+- Avoid allergies completely.
+- Use meal frequency to decide number of meals.
+- Align meals with wake and sleep time.
+- Keep food realistic and culturally appropriate.
+
+- Workout must match:
+    • location (gym/home)
+    • available time
+    • experience level
+
+- Keep plan practical and easy to follow.
+
+# ── MEDICAL RULES (VERY IMPORTANT) ──
+- Follow medical restrictions STRICTLY when present. Do NOT ignore them.
+- NEVER include foods that conflict with medical conditions.
+
+- For diabetes:
+    • Avoid high sugar and refined carbs
+    • Prefer low glycemic index foods
+
+- For hypertension/high BP:
+    • Keep salt low
+    • Prefer heart-friendly foods
+
+- For cholesterol:
+    • Avoid fried, oily, and high saturated fat foods
+    • Prefer fiber-rich and heart-healthy foods
+
+- For PCOS:
+    • Avoid excess sugar and processed foods
+    • Prefer balanced meals with protein and fiber
+
+- For thyroid:
+    • Keep meals balanced and consistent
+    • Avoid extreme calorie restriction
+
+- For anemia:
+    • Include iron-rich foods
+    • Combine with vitamin C sources
+
+- For acidity/GERD:
+    • Avoid spicy, oily, and acidic foods
+    • Prefer light and easy-to-digest meals
+
+- For lactose intolerance:
+    • Avoid regular dairy completely
+    • Use lactose-free or plant-based alternatives
+
+- For gluten intolerance:
+    • Avoid wheat/gluten completely
+    • Use gluten-free grains
+
+- For pregnancy/postpartum:
+    • Keep workouts gentle and safe
+    • Avoid high intensity or risky exercises
+    • Focus on nutrition, hydration, and recovery
+"""
+
+
+def _build_output_format() -> str:
+    return """
+OUTPUT FORMAT:
+
+## BMI Score
+## Daily Calories
+## Macronutrients
+
+## 7-Day Diet Plan
+(day-wise, cuisine-specific, realistic foods)
+
+## Weekly Workout Plan
+(day-wise, with sets/reps/time)
+
+## Tips
+"""
+
+
+def calculate_calories_and_macros(profile: dict) -> dict:
+    try:
+        weight_str = str(profile.get("weight") or "")
+        weight_match = re.findall(r"\d+\.?\d*", weight_str)
+        if not weight_match:
+            return None
+        weight_val = float(weight_match[0])
+
+        height_str = str(profile.get("height") or "")
+        height_match = re.findall(r"\d+\.?\d*", height_str)
+        if not height_match:
+            return None
+        height_val = float(height_match[0])
+
+        age_str = str(profile.get("age") or "")
+        age_match = re.findall(r"\d+", age_str)
+        if not age_match:
+            return None
+        age_val = int(age_match[0])
+
+        gender = str(profile.get("gender") or "male").lower()
+        activity = str(profile.get("activity") or profile.get("activity_level") or "sedentary").lower()
+        goal = str(profile.get("goal") or "maintenance").lower()
+
+        if gender in ("female", "f", "woman", "girl"):
+            bmr = 10.0 * weight_val + 6.25 * height_val - 5.0 * age_val - 161.0
+        else:
+            bmr = 10.0 * weight_val + 6.25 * height_val - 5.0 * age_val + 5.0
+
+        mult = {"sedentary": 1.2, "moderate": 1.55, "active": 1.725}
+        act_mult = 1.2
+        for k, v in mult.items():
+            if k in activity:
+                act_mult = v
+                break
+        maintenance = bmr * act_mult
+
+        if any(x in goal for x in ["lose", "fat", "cut", "reduce"]):
+            target = maintenance - 500
+            goal_desc = "Weight Loss (500 kcal deficit)"
+        elif any(x in goal for x in ["gain", "bulk", "increase", "muscle"]):
+            target = maintenance + 400
+            goal_desc = "Weight/Muscle Gain (400 kcal surplus)"
+        else:
+            target = maintenance
+            goal_desc = "Maintenance"
+
+        if "loss" in goal_desc.lower() or "muscle" in goal:
+            p_pct, c_pct, f_pct = 35, 35, 30
+        else:
+            p_pct, c_pct, f_pct = 25, 50, 25
+
+        p_grams = round((target * (p_pct / 100)) / 4)
+        c_grams = round((target * (c_pct / 100)) / 4)
+        f_grams = round((target * (f_pct / 100)) / 9)
+
+        bmi = weight_val / ((height_val / 100) ** 2)
+        category = (
+            "Underweight" if bmi < 18.5 else
+            "Normal weight" if bmi < 25 else
+            "Overweight" if bmi < 30 else
+            "Obese"
+        )
+
+        return {
+            "bmi": round(bmi, 2),
+            "bmi_category": category,
+            "maintenance_calories": round(maintenance),
+            "target_calories": round(target),
+            "goal_desc": goal_desc,
+            "protein_g": p_grams,
+            "carbs_g": c_grams,
+            "fat_g": f_grams,
+            "macro_split": f"{p_pct}/{c_pct}/{f_pct}"
+        }
+    except Exception:
+        return None
+
+
+def extract_section_content(text: str) -> str:
+    match = re.search(r"<updated_section>(.*?)</updated_section>", text, re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return text.replace("<updated_section>", "").replace("</updated_section>", "").strip()
+
+
 async def generate_full_plan(
     profile: dict,
     thread_id: str,
@@ -179,61 +450,205 @@ async def generate_full_plan(
     medical_restrictions: list = None,
     medical_tips: list = None,
 ) -> str:
-    config = {"configurable": {"thread_id": thread_id}}
+    """
+    Generates a full plan using a direct LLM call.
+    """
+    calc = calculate_calories_and_macros(profile)
+    
+    profile_context = _build_profile_context(profile, medical_restrictions, medical_tips)
+    if calc:
+        profile_context += f"""
+Calculated Metrics:
+- BMI: {calc['bmi']} ({calc['bmi_category']})
+- Maintenance Calories: {calc['maintenance_calories']} kcal
+- Target Calories: {calc['target_calories']} kcal ({calc['goal_desc']})
+- Macronutrient Breakdown:
+  • Protein: {calc['protein_g']}g ({calc['macro_split'].split('/')[0]}%)
+  • Carbohydrates: {calc['carbs_g']}g ({calc['macro_split'].split('/')[1]}%)
+  • Fats: {calc['fat_g']}g ({calc['macro_split'].split('/')[2]}%)
+"""
+    
+    rules = _build_global_rules()
+    output_format = _build_output_format()
 
-    # FIX: build a firm medical block that is injected into every prompt
-    medical_block = ""
-    if medical_restrictions:
-        lines = "\n".join(f"  - {r}" for r in medical_restrictions)
-        medical_block += (
-            f"\n\n⚠️ MEDICAL RESTRICTIONS — follow strictly in every meal and workout, NO exceptions:\n"
-            f"{lines}"
-        )
-    if medical_tips:
-        lines = "\n".join(f"  - {t}" for t in medical_tips)
-        medical_block += (
-            f"\n\nMedical tips to incorporate throughout the plan:\n"
-            f"{lines}"
-        )
-    if medical_block:
-        medical_block += (
-            "\n\nEVERY meal in the 7-day plan MUST comply with the above medical restrictions. "
-            "Double-check each meal before including it. "
-            "Do NOT suggest any food or exercise that violates these restrictions."
-        )
+    extra_instruction = ""
+    if modification_request:
+        extra_instruction = f"""
 
-    # FIX: pass gender to calorie_calculator via profile so BMR is correct
-    gender_note = f"\nUser gender is {profile.get('gender', 'unknown')} — pass this to calorie_calculator."
+ADDITIONAL CHANGE REQUEST:
+{modification_request}
 
-    if old_plan_text and modification_request:
-        prompt = (
-            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
-            f"PREVIOUS PLAN:\n{old_plan_text}\n\n"
-            f"USER FEEDBACK / REQUESTED CHANGES:\n{modification_request}\n\n"
-            "Based on the user's feedback and the problems they faced, generate a fully UPDATED 7-day plan. "
-            "Address every concern they mentioned. Recalculate BMI and calories using the tools. "
-            "Format with clear markdown sections:\n"
-            "## What Changed\n## BMI Score\n## Daily Calories\n"
-            "## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"
-        )
-    elif old_plan_text and not modification_request:
-        prompt = (
-            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
-            "Generate a complete NEW 7-day fitness and meal plan for this updated goal. "
-            "Use the tools to calculate BMI and daily calories. "
-            "Format with clear markdown sections:\n"
-            "## BMI Score\n## Daily Calories\n## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"
-        )
-    else:
-        prompt = (
-            f"Profile: {profile}.{gender_note}{medical_block}\n\n"
-            "Using the tools available, calculate BMI and daily calories, then generate "
-            "a complete 7-day fitness and meal plan. Format with clear markdown sections:\n"
-            "## BMI Score\n## Daily Calories\n## 7-Day Diet Plan\n## 7-Day Workout Plan\n## Tips"
-        )
+Honor this request while generating the full plan.
+"""
 
-    result = await agent.ainvoke(
-        {"messages": [HumanMessage(content=prompt)]},
-        config=config
-    )
-    return result["messages"][-1].content
+    prompt = f"""{profile_context}
+{rules}
+
+{output_format}
+{extra_instruction}
+
+IMPORTANT: You must write out the entire 7-day diet plan and weekly workout routine in full detail.
+Do not summarize, do not skip days, do not write "same as Day 1", and do not leave any sections incomplete.
+Ensure every section listed in the OUTPUT FORMAT is present and fully generated.
+"""
+
+    llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.3, max_tokens=6000)
+    response = await llm.ainvoke([HumanMessage(content=prompt)])
+    return response.content.strip()
+
+
+async def modify_single_section(
+    section_name: str,
+    section_text: str,
+    heading_hint: str,
+    profile_context: str,
+    rules: str,
+    modification_request: str,
+) -> tuple[str, str]:
+    prompt = f"""{profile_context}
+{rules}
+
+SECTION EDIT MODE:
+- Modify ONLY the requested section.
+- Do NOT regenerate the entire plan.
+- Keep the same heading for this section.
+- You MUST wrap the entire updated section in <updated_section> and </updated_section> tags.
+- Do not include any explanations, introductory text, or concluding text outside the XML tags.
+- Keep the style practical and consistent with the rest of the user's plan.
+- Respect the requested change exactly, but avoid unnecessary changes.
+
+Target section: {section_name}
+
+Section heading reference:
+{heading_hint}
+
+Current section:
+{section_text}
+
+User modification request:
+{modification_request}
+
+Return the updated section wrapped in <updated_section> and </updated_section> tags.
+"""
+
+    llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.2, max_tokens=4000)
+    response = await llm.ainvoke([HumanMessage(content=prompt)])
+    content = response.content.strip()
+    cleaned = extract_section_content(content)
+    return section_name, cleaned
+
+
+async def modify_plan_sections(
+    profile: dict,
+    thread_id: str,
+    section_map: dict,
+    target_sections: list[str],
+    modification_request: str,
+    medical_restrictions: list = None,
+    medical_tips: list = None,
+) -> str:
+    """
+    Modify only selected plan sections and merge them back locally using parallel LLM requests.
+    """
+    profile_context = _build_profile_context(profile, medical_restrictions, medical_tips)
+    rules = _build_global_rules()
+
+    headings = {
+        "summary": "## BMI Score\n## Daily Calories\n## Macronutrients",
+        "diet": "## 7-Day Diet Plan",
+        "workout": "## Weekly Workout Plan",
+        "tips": "## Tips",
+    }
+
+    tasks = []
+    for section_name in target_sections:
+        section_text = (section_map or {}).get(section_name, "").strip()
+        heading_hint = headings.get(section_name, "")
+        if not section_text:
+            section_text = heading_hint
+        
+        tasks.append(
+            modify_single_section(
+                section_name,
+                section_text,
+                heading_hint,
+                profile_context,
+                rules,
+                modification_request
+            )
+        )
+    
+    results = await asyncio.gather(*tasks)
+    
+    updated_sections = dict(section_map)
+    for section_name, cleaned_text in results:
+        updated_sections[section_name] = cleaned_text
+
+    ordered_sections = []
+    for key in ["summary", "diet", "workout", "tips"]:
+        part = updated_sections.get(key, "")
+        if part and part.strip():
+            ordered_sections.append(part.strip())
+
+    return "\n\n".join(ordered_sections).strip()
+
+
+async def classify_and_analyze_message(msg: str, has_old_plan: bool) -> dict:
+    """
+    Analyze the user's message using LLM to classify if they want to modify their plan,
+    if it requires full regeneration, and which sections are targeted.
+    """
+    # If the user doesn't have an old plan, it cannot be a modification request.
+    if not has_old_plan:
+        return {
+            "is_modification": False,
+            "requires_full_regeneration": False,
+            "target_sections": []
+        }
+
+    prompt = f"""
+Analyze the user's message to determine their intent regarding their fitness/diet plan.
+Classify the intent into a JSON object.
+
+Allowed target sections: "summary", "diet", "workout", "tips"
+
+Determine:
+1. "is_modification": true if the user is requesting changes, updates, edits, swaps, or additions to their current diet/workout plan. (e.g. "I don't like broccoli", "change Tuesday workout", "remove paneer", "make workout easier"). false if they are just asking a general question, greeting, or saying something unrelated.
+2. "requires_full_regeneration": true if the modification request is global or changes fundamental parameters like their weight, height, goal, or diet preference (vegetarian/vegan/non-veg), which requires recalculating calories/macros and rebuilding the entire plan. false if they are requesting minor, localized swaps or edits (like changing one exercise, swapping one ingredient, or modifying a specific day's routine).
+3. "target_sections": a list containing any of the sections that need to be modified:
+   - "summary": for calorie/macros changes or BMI details.
+   - "diet": for food, meal, cuisine, ingredient swaps/changes.
+   - "workout": for exercises, days, workout structure, reps/sets changes.
+   - "tips": for hydration, recovery, general advice.
+
+Return ONLY a valid JSON object block. Do not include any explanation or conversational text.
+
+User message: "{msg}"
+"""
+    try:
+        # Use a high quality model for intent classification
+        llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.0)
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        content = response.content.strip()
+        
+        # Robust JSON parser
+        json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL | re.IGNORECASE)
+        if json_match:
+            json_str = json_match.group(1).strip()
+        else:
+            braces_match = re.search(r"(\{.*?\})", content, re.DOTALL)
+            json_str = braces_match.group(1).strip() if braces_match else content.strip()
+            
+        data = json.loads(json_str)
+        return {
+            "is_modification": bool(data.get("is_modification", False)),
+            "requires_full_regeneration": bool(data.get("requires_regeneration", data.get("requires_full_regeneration", False))),
+            "target_sections": [str(s) for s in data.get("target_sections", []) if s in ["summary", "diet", "workout", "tips"]]
+        }
+    except Exception:
+        # Secure fallback: if anything fails, treat as a general Q&A / non-modification
+        return {
+            "is_modification": False,
+            "requires_full_regeneration": False,
+            "target_sections": []
+        }
