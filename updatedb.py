@@ -1,5 +1,5 @@
 from sqlalchemy.orm import Session
-from modeldb import User, Plan
+from modeldb import User, Plan, ProgressLog
 
 # FIX: use sentinel to distinguish "not provided" from intentional None/clear
 _UNSET = object()
@@ -58,4 +58,44 @@ def get_latest_plan_by_identity(db: Session, user_id: str, name: str):
         .filter(Plan.user_id == user_id, Plan.name == name)
         .order_by(Plan.created_at.desc())
         .first()
+    )
+
+
+def get_all_plans_by_user(db: Session, user_id: str):
+    """Fetch all plans for a user, newest first — used by the Plan History tab."""
+    return (
+        db.query(Plan)
+        .filter(Plan.user_id == user_id)
+        .order_by(Plan.created_at.desc())
+        .all()
+    )
+
+
+def log_progress_entry(db: Session, user_id: str, date: str, weight: float, note: str = ""):
+    """
+    Upsert a daily progress entry.
+    If an entry for this user+date already exists, overwrite it.
+    Otherwise create a new record.
+    """
+    entry = db.query(ProgressLog).filter(
+        ProgressLog.user_id == user_id,
+        ProgressLog.date == date
+    ).first()
+    if entry:
+        entry.weight = weight
+        entry.note   = note
+    else:
+        entry = ProgressLog(user_id=user_id, date=date, weight=weight, note=note)
+        db.add(entry)
+    db.commit()
+    return entry
+
+
+def get_progress_entries(db: Session, user_id: str):
+    """Fetch all progress log entries for a user, sorted chronologically."""
+    return (
+        db.query(ProgressLog)
+        .filter(ProgressLog.user_id == user_id)
+        .order_by(ProgressLog.date.asc())
+        .all()
     )

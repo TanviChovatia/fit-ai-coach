@@ -9,3 +9,15 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     is_plan: bool = False
+
+class GroceryRequest(BaseModel):
+    """Request body for the /generate_grocery_list endpoint."""
+    plan_text: str
+    user_name: str = "User"
+
+class ProgressRequest(BaseModel):
+    """Request body for the /log_progress endpoint."""
+    user_id: str
+    date: str        # YYYY-MM-DD
+    weight: float    # kg
+    note: str = ""

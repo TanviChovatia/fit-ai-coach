@@ -652,3 +652,69 @@ User message: "{msg}"
             "requires_full_regeneration": False,
             "target_sections": []
         }
+
+
+async def generate_grocery_list_from_plan(plan_text: str) -> dict:
+    """
+    Use the LLM to extract all food ingredients from the 7-day diet plan
+    and group them by shopping category with approximate weekly quantities.
+    Returns a dict: {"categories": [{"name": str, "items": [str, ...]}, ...]}
+    """
+    prompt = f"""You are a grocery list assistant. Extract ALL food ingredients from this 7-day diet plan and organize them into a weekly shopping list.
+
+Group the items by the following categories (use only categories that have items):
+- Proteins
+- Vegetables & Fruits
+- Grains & Cereals
+- Dairy & Alternatives
+- Fats & Oils
+- Condiments & Spices
+- Beverages & Others
+
+RULES:
+1. Combine duplicate ingredients across days and sum up approximate weekly quantities.
+2. Add approximate weekly quantity to each item (e.g. "Chicken breast — 700g", "Eggs — 14 pcs").
+3. Include ONLY food items — skip exercises, water intake instructions, and supplements.
+4. Keep item names concise and clear.
+5. Return ONLY valid JSON in this exact format, nothing else:
+
+{{
+  "categories": [
+    {{
+      "name": "Proteins",
+      "items": ["Chicken breast — 700g", "Eggs — 14 pcs"]
+    }},
+    {{
+      "name": "Vegetables & Fruits",
+      "items": ["Spinach — 400g", "Banana — 7 pcs"]
+    }}
+  ]
+}}
+
+Diet Plan:
+{plan_text[:4000]}
+"""
+    try:
+        llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.0, max_tokens=2000)
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        content = response.content.strip()
+
+        # Robust JSON extraction
+        json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL | re.IGNORECASE)
+        if json_match:
+            json_str = json_match.group(1).strip()
+        else:
+            braces_match = re.search(r"(\{.*\})", content, re.DOTALL)
+            json_str = braces_match.group(1).strip() if braces_match else content.strip()
+
+        data = json.loads(json_str)
+        # Validate structure
+        if "categories" not in data or not isinstance(data["categories"], list):
+            raise ValueError("Invalid grocery list structure")
+        return data
+    except Exception:
+        return {
+            "categories": [
+                {"name": "All Items", "items": ["Could not parse grocery list. Please try again."]}
+            ]
+        }

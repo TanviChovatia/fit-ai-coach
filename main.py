@@ -5,9 +5,9 @@ from sqlalchemy.orm import Session
 
 from db import SessionLocal, engine, Base
 from modeldb import User
-from modell import ChatRequest, ChatResponse
-from llmmodel import chat_reply, generate_full_plan, modify_plan_sections, extract_profile_fields_via_llm, classify_and_analyze_message
-from updatedb import create_or_update_user, save_plan, get_latest_plan_by_identity
+from modell import ChatRequest, ChatResponse, GroceryRequest, ProgressRequest
+from llmmodel import chat_reply, generate_full_plan, modify_plan_sections, extract_profile_fields_via_llm, classify_and_analyze_message, generate_grocery_list_from_plan
+from updatedb import create_or_update_user, save_plan, get_latest_plan_by_identity, get_all_plans_by_user, log_progress_entry, get_progress_entries
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1122,3 +1122,54 @@ async def chat(request: ChatRequest, db: Session = Depends(get_db)):
     # Fallback
     reply = await chat_reply(msg, sid, db_profile)
     return ChatResponse(reply=strip_tags(reply), is_plan=False)
+
+
+# ─────────────────────────────────────────────────────────────────
+# Plan History
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/plan_history")
+async def plan_history(user_id: str, db: Session = Depends(get_db)):
+    """Return all saved plans for a user, newest first."""
+    plans = get_all_plans_by_user(db, user_id)
+    return [
+        {
+            "id":         p.id,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "plan_text":  p.plan_text,
+            "name":       p.name or "User",
+        }
+        for p in plans
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────
+# Progress Tracker
+# ─────────────────────────────────────────────────────────────────
+
+@app.post("/log_progress")
+async def log_progress(request: ProgressRequest, db: Session = Depends(get_db)):
+    """Upsert a daily weight entry for the progress tracker."""
+    log_progress_entry(db, request.user_id, request.date, request.weight, request.note)
+    return {"success": True}
+
+
+@app.get("/get_progress")
+async def get_progress(user_id: str, db: Session = Depends(get_db)):
+    """Return all progress log entries for a user sorted chronologically."""
+    entries = get_progress_entries(db, user_id)
+    return [
+        {"date": e.date, "weight": e.weight, "note": e.note or ""}
+        for e in entries
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────
+# Grocery List Generator
+# ─────────────────────────────────────────────────────────────────
+
+@app.post("/generate_grocery_list")
+async def generate_grocery_list(request: GroceryRequest):
+    """Use the LLM to extract and categorize ingredients from a plan."""
+    data = await generate_grocery_list_from_plan(request.plan_text)
+    return data

@@ -21,7 +21,11 @@
 | ✏️ **Section-Based Modifications** | Edits only the targeted section (diet / workout / tips) in parallel — without touching the rest |
 | 🏥 **Medical Awareness** | Adapts plans for Diabetes, High BP, and Injuries using evidence-based rules |
 | 🔒 **Persistent User Profiles** | Stores all 17 fields per user in SQLite via SQLAlchemy — resumes across sessions |
-| 🎨 **Premium Streamlit UI** | Clean chat UI with accordion plan sections, sidebar profile card, and progress tracking |
+| 🎨 **Premium Streamlit UI** | Centered, scrollable ChatGPT-style chat view with quick-reply modification chips |
+| 📄 **Professional PDF Export** | Generate styled, multi-page PDFs of your plans with headers, page numbers, and custom formatting |
+| 📋 **Active Plan History Tab** | Retain and browse every plan ever generated or modified, each with its own PDF export |
+| 📈 **Weekly Progress Tracker** | Log daily weight, monitor metrics (start, current, change), and view interactive Plotly spline charts |
+| 🛒 **Categorized Grocery List** | One-click AI extraction of ingredients from your 7-day diet into a categorized shopping list |
 
 ---
 
